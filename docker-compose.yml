@@ -1,0 +1,192 @@
+version: '3.8'
+
+services:
+  # Aplicación principal de dashboards
+  dashboard-app:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: apg-bi-dashboard
+    ports:
+      - "8777:8777"
+    volumes:
+      # Montar configuración principal (editable sin rebuild)
+      - ./config.yaml:/app/config.yaml:ro
+      # Volumen para logs
+      - ./logs:/app/logs
+      # Volumen para assets si hay cambios
+      - ./assets:/app/assets:ro
+      # Volumen para recursos
+      - ./resource:/app/resource:ro
+    environment:
+      # Variables de entorno para la aplicación
+      - FLASK_ENV=production
+      - REDIS_HOST=redis-cache
+      - REDIS_PORT=6379
+      - POSTGRES_HOST=postgres-db
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=apg_bi
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=admin123
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8777/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Base de datos PostgreSQL
+  postgres-db:
+    image: postgres:15-alpine
+    container_name: apg-bi-postgres
+    environment:
+      - POSTGRES_DB=apg_bi
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=admin123
+      - POSTGRES_INITDB_ARGS=--encoding=UTF-8 --lc-collate=C --lc-ctype=C
+      # Configuraciones de rendimiento
+      - POSTGRES_SHARED_PRELOAD_LIBRARIES=pg_stat_statements
+    volumes:
+      # Persistir datos de la base de datos
+      - postgres_data:/var/lib/postgresql/data
+      # Scripts de inicialización
+      - ./docker/init-db:/docker-entrypoint-initdb.d:ro
+      # Configuración personalizada de PostgreSQL
+      - ./docker/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d apg_bi"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # Configuraciones de recursos
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 512M
+
+  # Redis para cache y gestión de sesiones
+  redis-cache:
+    image: redis:7-alpine
+    container_name: apg-bi-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+      - ./docker/redis.conf:/etc/redis/redis.conf:ro
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    command: redis-server /etc/redis/redis.conf
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Configuraciones de recursos
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
+
+  # Nginx como reverse proxy y load balancer
+  nginx:
+    image: nginx:alpine
+    container_name: apg-bi-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/ssl:/etc/nginx/ssl:ro
+      - ./logs/nginx:/var/log/nginx
+    depends_on:
+      dashboard-app:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Servicio de monitoreo y métricas (opcional)
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: apg-bi-redis-commander
+    environment:
+      - REDIS_HOSTS=local:redis-cache:6379
+      - HTTP_USER=admin
+      - HTTP_PASSWORD=admin123
+    ports:
+      - "8081:8081"
+    depends_on:
+      - redis-cache
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    profiles:
+      - monitoring
+
+  # pgAdmin para gestión de PostgreSQL (opcional)
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: apg-bi-pgadmin
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@apg.com
+      - PGADMIN_DEFAULT_PASSWORD=admin123
+      - PGADMIN_CONFIG_SERVER_MODE=False
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "8080:80"
+    depends_on:
+      - postgres-db
+    restart: unless-stopped
+    networks:
+      - dashboard-network
+    profiles:
+      - monitoring
+
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/postgres
+  redis_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/redis
+  pgadmin_data:
+    driver: local
+
+networks:
+  dashboard-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16
